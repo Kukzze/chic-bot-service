@@ -174,7 +174,13 @@ process.on('unhandledRejection', (reason) => {
 // -------------------------------------------------------------
 const PORT = process.env.PORT || 3000;
 const server = http.createServer((req, res) => {
-  if (req.url === '/logs') {
+  if (req.url.startsWith('/logs')) {
+    // Logs stay private unless LOGS_KEY is set on the host and passed as ?key=
+    const key = new URL(req.url, 'http://localhost').searchParams.get('key');
+    if (!process.env.LOGS_KEY || key !== process.env.LOGS_KEY) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Not found');
+    }
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end(memoryLogs.join('\n'));
   }
@@ -1533,19 +1539,40 @@ let memeInterval = null;
 const postedMemeUrls = new Set();
 const MEME_INTERVAL_MS = 60 * 60 * 1000;
 
-async function postAutomatedMemeDrop() {
-  try {
-    const subreddits = ['GymMemes', 'fitnessmemes', 'wholesomegymmemes'];
-    const sub = subreddits[Math.floor(Math.random() * subreddits.length)];
-    const res = await fetch(`https://meme-api.com/gimme/${sub}/5`);
-    if (!res.ok) return;
-    const data = await res.json();
-    const memes = (data.memes || []).filter(m => m.url && !m.nsfw && !m.spoiler && !postedMemeUrls.has(m.url));
-    if (memes.length === 0) return;
+const MEME_SUBREDDITS = ['GymMemes', 'fitnessmemes', 'wholesomegymmemes'];
+const MEME_RETRY_MS = 10 * 60 * 1000;
+let memeRetryTimer = null;
 
-    const meme = memes[0];
+// Finds a fresh, safe meme, trying every subreddit in random order before giving up
+async function findFreshMeme() {
+  const order = [...MEME_SUBREDDITS].sort(() => Math.random() - 0.5);
+  for (const sub of order) {
+    try {
+      const res = await fetch(`https://meme-api.com/gimme/${sub}/25`, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) {
+        log(`[Meme Drop] r/${sub} returned HTTP ${res.status}`);
+        continue;
+      }
+      const data = await res.json();
+      const fresh = (data.memes || []).filter(m => m.url && !m.nsfw && !m.spoiler && !postedMemeUrls.has(m.url));
+      if (fresh.length) return fresh[Math.floor(Math.random() * fresh.length)];
+      log(`[Meme Drop] r/${sub} had nothing new`);
+    } catch (err) {
+      log(`[Meme Drop] r/${sub} failed: ${err.message}`);
+    }
+  }
+  return null;
+}
+
+// Posts one meme; any miss schedules a retry instead of silently skipping the hour
+async function postAutomatedMemeDrop() {
+  clearTimeout(memeRetryTimer);
+  try {
+    const meme = await findFreshMeme();
+    if (!meme) throw new Error("no fresh meme available");
+
     postedMemeUrls.add(meme.url);
-    if (postedMemeUrls.size > 200) {
+    if (postedMemeUrls.size > 500) {
       const first = postedMemeUrls.values().next().value;
       postedMemeUrls.delete(first);
     }
@@ -1565,7 +1592,8 @@ async function postAutomatedMemeDrop() {
     log(`[Meme Drop] Posted meme "${meme.title}" to #${MEMES_CH} (ID: ${msg.id})`);
     reactEmoji(MEMES_CH, msg.id, "😂");
   } catch (err) {
-    log(`[Meme Drop Err] ${err.message}`);
+    log(`[Meme Drop Err] ${err.message}, retrying in ${MEME_RETRY_MS / 60000} min`);
+    memeRetryTimer = setTimeout(postAutomatedMemeDrop, MEME_RETRY_MS);
   }
 }
 
